@@ -1,0 +1,19 @@
+
+# Python
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Notebooks (optional)
+*.ipynb
+
+# Images
+*.png
+*.jpg
+*.PNG
+*.JPG
+
+# Data
+*.csv
