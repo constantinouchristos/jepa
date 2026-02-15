@@ -1,0 +1,108 @@
+[project]
+name = "clustering-anchored-jepa-vision"
+version = "0.1.0"
+description = "Clustering-Anchored JEPA for Vision - Self-supervised learning with GMM supervision"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Your Name", email = "your.email@example.com" }
+]
+keywords = ["deep-learning", "self-supervised", "vision", "jepa", "clustering"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "torchaudio>=2.0.0",
+    "numpy>=1.24.0",
+    "pillow>=9.0.0",
+    "tqdm>=4.65.0",
+    "matplotlib>=3.7.0",
+    "ipykernel>=7.2.0",
+    "datasets>=4.5.0",
+    "ipywidgets>=8.1.8",
+    "huggingface-hub>=1.4.1",
+    "scikit-learn>=1.7.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "ruff>=0.1.0",
+    "mypy>=1.0.0",
+    "ipython>=8.0.0",
+]
+notebook = [
+    "jupyter>=1.0.0",
+    "jupyterlab>=4.0.0",
+    "ipywidgets>=8.0.0",
+    "scikit-learn>=1.3.0",
+]
+distributed = [
+    "deepspeed>=0.12.0",
+]
+visualization = [
+    "umap-learn>=0.5.0",
+    "seaborn>=0.12.0",
+]
+all = [
+    "clustering-anchored-jepa-vision[dev,notebook,distributed,visualization]",
+]
+
+[project.urls]
+Homepage = "https://github.com/yourusername/clustering-anchored-jepa-vision"
+Documentation = "https://github.com/yourusername/clustering-anchored-jepa-vision#readme"
+Repository = "https://github.com/yourusername/clustering-anchored-jepa-vision"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["train"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # Pyflakes
+    "I",      # isort
+    "N",      # pep8-naming
+    "UP",     # pyupgrade
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "SIM",    # flake8-simplify
+]
+ignore = [
+    "E501",   # line too long (handled by formatter)
+    "B008",   # function call in default argument
+    "N806",   # variable in function should be lowercase
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["train"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --cov=train --cov-report=term-missing"

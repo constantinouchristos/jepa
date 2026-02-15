@@ -1,0 +1,446 @@
+================================================================================
+CLUSTERING-ANCHORED JEPA FOR VISION - TRAINING INSTRUCTIONS
+================================================================================
+
+This document outlines the complete training pipeline for the Vision JEPA model.
+
+================================================================================
+OVERVIEW
+================================================================================
+
+The training consists of two main phases:
+
+    Phase 1: GMM Fitting
+    ├── Extract features from images using pretrained DINO
+    ├── Fit a Gaussian Mixture Model on the features
+    └── Save GMM checkpoint for Phase 2
+
+    Phase 2: JEPA Training
+    ├── Load frozen GMM for soft cluster labels
+    ├── Train Vision Transformer with dual objectives:
+    │   ├── JEPA loss: Predict masked regions in latent space
+    │   └── Cluster loss: Match GMM soft assignments
+    └── Save trained encoder checkpoints
+
+================================================================================
+STEP 0: ENVIRONMENT SETUP
+================================================================================
+
+Option A: Using uv (recommended)
+--------------------------------
+    cd /home/cconstantinou/maeve/projects/jepa/image/clustering-anchored-jepa-vision
+
+    # Install base dependencies
+    uv sync
+
+    # Install with all optional dependencies
+    uv sync --all-extras
+
+    # Or install specific extras
+    uv sync --extra notebook --extra distributed
+
+Option B: Using pip
+-------------------
+    cd /home/cconstantinou/maeve/projects/jepa/image/clustering-anchored-jepa-vision
+
+    pip install -e .
+
+    # With extras
+    pip install -e ".[all]"
+
+Verify Installation
+-------------------
+    python -c "import torch; print(f'PyTorch: {torch.__version__}')"
+    python -c "import torchvision; print(f'TorchVision: {torchvision.__version__}')"
+    python -c "from train.gmm import GradientGMM; print('GMM module OK')"
+    python -c "from train.jepa import VisionEncoder; print('JEPA module OK')"
+
+================================================================================
+STEP 1: TEST COMPONENTS (OPTIONAL BUT RECOMMENDED)
+================================================================================
+
+Before training, run the test notebooks to verify all components work:
+
+    cd /home/cconstantinou/maeve/projects/jepa/image/development
+    jupyter lab
+
+Run notebooks in order:
+    1. 01_data_loading.ipynb      - Test data pipeline
+    2. 02_feature_extraction.ipynb - Test DINO feature extraction
+    3. 03_gmm_testing.ipynb       - Test GMM fitting
+    4. 04_encoder_forward_pass.ipynb - Test vision encoder
+    5. 05_masking_utilities.ipynb - Test masking
+    6. 06_full_training_step.ipynb - Test complete training step
+
+================================================================================
+STEP 2: PREPARE DATA
+================================================================================
+
+You have two options for loading ImageNet data:
+
+OPTION A: Folder-Based ImageNet (Traditional)
+---------------------------------------------
+Expected directory structure:
+
+    /path/to/imagenet/
+    ├── train/
+    │   ├── n01440764/
+    │   │   ├── n01440764_10026.JPEG
+    │   │   └── ...
+    │   ├── n01443537/
+    │   └── ... (1000 class folders)
+    └── val/
+        ├── n01440764/
+        └── ...
+
+Set your data path:
+    export IMAGENET_DIR=/path/to/imagenet
+
+OPTION B: HuggingFace ImageNet (Recommended)
+--------------------------------------------
+Use HuggingFace datasets to stream ImageNet directly:
+
+1. Get access to ImageNet on HuggingFace:
+   - Visit https://huggingface.co/datasets/ILSVRC/imagenet-1k
+   - Accept the license terms
+   - Get your HuggingFace token from https://huggingface.co/settings/tokens
+
+2. Set your token:
+    export HF_TOKEN=your_huggingface_token
+
+3. The dataset will be automatically downloaded and cached on first use.
+   Default cache location: ~/.cache/huggingface/datasets/
+
+Advantages of HuggingFace:
+   - No manual download/extraction required
+   - Automatic caching and versioning
+   - Works with the same training scripts (add --use_hf flag)
+
+================================================================================
+PHASE 1: GMM FITTING
+================================================================================
+
+The GMM learns cluster centers from image patches. These clusters guide JEPA
+training by providing soft supervision targets.
+
+RECOMMENDED: Raw Normalized Patches (No Pretrained Model)
+---------------------------------------------------------
+Fit GMM directly on raw 16x16 patches, normalized per-patch.
+This is fully self-supervised with no external pretrained model.
+
+    cd /home/cconstantinou/maeve/projects/jepa/image/clustering-anchored-jepa-vision
+
+    # Using HuggingFace (recommended)
+    python train/gmm/fit_gmm.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --patch_normalize per_patch \
+        --K 1024
+
+    # Using folder-based ImageNet
+    python train/gmm/fit_gmm.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --patch_normalize per_patch \
+        --K 1024
+
+Patch Normalization Options:
+    - per_patch: Zero mean, unit variance per patch (recommended)
+    - global: Use ImageNet mean/std statistics
+    - none: No normalization (raw pixel values)
+
+ALTERNATIVE: Pretrained DINO Features
+-------------------------------------
+Use features from a pretrained DINO model (requires external model).
+
+    python train/gmm/fit_gmm.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/gmm \
+        --feature_extractor dinov2_vitb14 \
+        --K 1024
+
+Available Feature Extractors:
+    - dinov2_vits14  (384-dim, smaller, faster)
+    - dinov2_vitb14  (768-dim)
+    - dinov2_vitl14  (1024-dim, larger)
+    - dino_vits16    (384-dim, original DINO)
+    - dino_vitb16    (768-dim, original DINO)
+
+Full Options (Raw Patches)
+--------------------------
+    python train/gmm/fit_gmm.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --patch_normalize per_patch \
+        --K 1024 \
+        --batch_size 64 \
+        --num_workers 8 \
+        --max_images 100000 \
+        --tokens_per_update 1000000 \
+        --max_tokens_per_update 2000000 \
+        --chunk_size 512 \
+        --sgd_batch_size 4096 \
+        --n_sgd_steps 1000 \
+        --lr 0.01 \
+        --save_every 5
+
+Multi-GPU GMM Fitting
+---------------------
+    torchrun --nproc_per_node=4 train/gmm/fit_gmm.py \
+        --use_hf \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --K 1024
+
+Output
+------
+    checkpoints/gmm/
+    ├── gmm.pt              # Final GMM checkpoint
+    ├── gmm_update1.pt      # Intermediate checkpoints
+    ├── gmm_update2.pt
+    └── ...
+
+================================================================================
+PHASE 2: JEPA TRAINING
+================================================================================
+
+Train the Vision Transformer with JEPA + clustering objectives.
+
+IMPORTANT: If you trained GMM on raw patches (--use_raw_patches), you MUST
+use --gmm_on_raw_patches flag during JEPA training to match the features.
+
+Basic Usage with Raw Patches GMM (Recommended)
+----------------------------------------------
+    python train/jepa/train.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --gmm_on_raw_patches \
+        --patch_normalize per_patch \
+        --model vit_base_patch16
+
+Basic Usage with Pretrained Features GMM
+----------------------------------------
+    python train/jepa/train.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --model vit_base_patch16
+
+Full Options
+------------
+    python train/jepa/train.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --model vit_base_patch16 \
+        --img_size 224 \
+        --K 1024 \
+        --mask_type block \
+        --mask_ratio 0.75 \
+        --num_mask_blocks 4 \
+        --batch_size 64 \
+        --max_steps 100000 \
+        --lr 1e-4 \
+        --weight_decay 0.05 \
+        --ema_decay 0.996 \
+        --cluster_weight_start 1.0 \
+        --cluster_weight_end 0.01 \
+        --save_every 5000 \
+        --log_every 10
+
+Multi-GPU Training
+------------------
+    torchrun --nproc_per_node=4 train/jepa/train.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --model vit_base_patch16 \
+        --batch_size 64
+
+8-GPU Training (2 nodes x 4 GPUs)
+---------------------------------
+    # On node 0
+    torchrun --nproc_per_node=4 --nnodes=2 --node_rank=0 \
+        --master_addr=<master_ip> --master_port=29500 \
+        train/jepa/train.py ...
+
+    # On node 1
+    torchrun --nproc_per_node=4 --nnodes=2 --node_rank=1 \
+        --master_addr=<master_ip> --master_port=29500 \
+        train/jepa/train.py ...
+
+Resume Training
+---------------
+    python train/jepa/train.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --resume ./checkpoints/jepa/checkpoint_50000.pt
+
+Model Options
+-------------
+    - vit_small_patch16  (~22M params, faster training)
+    - vit_base_patch16   (~86M params, recommended)
+    - vit_large_patch16  (~300M params, best quality)
+
+Output
+------
+    checkpoints/jepa/
+    ├── checkpoint_5000.pt
+    ├── checkpoint_10000.pt
+    ├── ...
+    ├── checkpoint_final.pt
+    └── log.txt
+
+Expected Runtime
+----------------
+    - 100k steps with ViT-B/16: ~24-48 hours on 4 GPUs
+    - Scales linearly with batch size and GPUs
+
+================================================================================
+MONITORING TRAINING
+================================================================================
+
+View Training Logs
+------------------
+    tail -f ./checkpoints/jepa/log.txt
+
+Log Format
+----------
+    step    jepa_loss    cluster_loss    cluster_weight
+    10      0.523456     2.345678        0.9990
+    20      0.498765     2.123456        0.9980
+    ...
+
+Plot Training Curves
+--------------------
+    python -c "
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    data = np.loadtxt('./checkpoints/jepa/log.txt')
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    axes[0].plot(data[:, 0], data[:, 1]); axes[0].set_title('JEPA Loss')
+    axes[1].plot(data[:, 0], data[:, 2]); axes[1].set_title('Cluster Loss')
+    axes[2].plot(data[:, 0], data[:, 3]); axes[2].set_title('Cluster Weight')
+    plt.savefig('training_curves.png')
+    print('Saved training_curves.png')
+    "
+
+================================================================================
+QUICK START EXAMPLE
+================================================================================
+
+Complete workflow using raw patches (recommended, no pretrained model):
+
+    # 1. Setup
+    cd /home/cconstantinou/maeve/projects/jepa/image/clustering-anchored-jepa-vision
+    uv sync --all-extras
+    export HF_TOKEN=your_huggingface_token
+
+    # 2. Fit GMM on raw normalized patches
+    python train/gmm/fit_gmm.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --patch_normalize per_patch \
+        --K 1024 \
+        --max_images 50000 \
+        --tokens_per_update 1000000 \
+        --chunk_size 512
+
+    # 3. Train JEPA (use --gmm_on_raw_patches to match GMM training)
+    torchrun --nproc_per_node=4 train/jepa/train.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt \
+        --gmm_on_raw_patches \
+        --patch_normalize per_patch \
+        --model vit_base_patch16 \
+        --max_steps 100000
+
+    # 4. Check results
+    ls -la ./checkpoints/jepa/
+
+Alternative: Using folder-based ImageNet:
+
+    export IMAGENET_DIR=/path/to/imagenet
+
+    python train/gmm/fit_gmm.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/gmm \
+        --feature_extractor dinov2_vitb14 \
+        --K 1024
+
+    torchrun --nproc_per_node=4 train/jepa/train.py \
+        --data_dir $IMAGENET_DIR/train \
+        --output_dir ./checkpoints/jepa \
+        --gmm_path ./checkpoints/gmm/gmm.pt
+
+================================================================================
+TROUBLESHOOTING
+================================================================================
+
+CUDA Out of Memory
+------------------
+    - Reduce batch_size (e.g., 32 instead of 64)
+    - Use smaller model (vit_small_patch16)
+    - Reduce num_workers
+
+Slow Data Loading
+-----------------
+    - Increase num_workers (8-16)
+    - Use SSD storage for dataset
+    - Check disk I/O with `iostat`
+
+NaN Loss
+--------
+    - Reduce learning rate
+    - Check for corrupted images in dataset
+    - Increase gradient clipping (default is 1.0)
+
+GMM Not Converging
+------------------
+    - Increase n_sgd_steps
+    - Reduce K (fewer clusters)
+    - Check feature extractor is loading correctly
+
+================================================================================
+FILE STRUCTURE
+================================================================================
+
+clustering-anchored-jepa-vision/
+├── pyproject.toml              # Project dependencies
+├── training_instructions.txt   # This file
+├── train/
+│   ├── data/
+│   │   ├── __init__.py
+│   │   └── hf_dataset.py       # HuggingFace ImageNet loaders
+│   ├── gmm/
+│   │   ├── __init__.py
+│   │   ├── gmm.py              # GradientGMM, FrozenGMM
+│   │   ├── feature_extractor.py # DINO feature extraction
+│   │   ├── dataset.py          # Folder-based ImageNet dataset
+│   │   └── fit_gmm.py          # GMM fitting script
+│   └── jepa/
+│       ├── __init__.py
+│       ├── model.py            # VisionEncoder, TargetEncoder
+│       ├── masking.py          # Block/random masking
+│       ├── augment.py          # Image augmentations
+│       ├── dataset.py          # JEPA dataset (folder-based)
+│       ├── utils.py            # EMA, checkpointing
+│       └── train.py            # Main training script
+└── evaluation/                 # (to be implemented)
+
+================================================================================
