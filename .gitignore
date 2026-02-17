@@ -17,3 +17,12 @@ __pycache__/
 
 # Data
 *.csv
+
+/checkpoints
+
+
+*.json
+
+/scripts
+
+

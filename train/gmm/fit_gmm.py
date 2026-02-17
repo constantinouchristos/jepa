@@ -4,28 +4,48 @@
 Fit GMM on vision features.
 
 Usage:
-    # Using raw normalized patches (recommended - no pretrained model):
+    # Single dataset (ImageNet-1K):
     python fit_gmm.py \
         --use_hf \
-        --hf_token YOUR_HF_TOKEN \
+        --hf_token $HF_TOKEN \
         --output_dir ./checkpoints/gmm \
         --use_raw_patches \
-        --K 1024
+        --skip_upsampling \
+        --color_jitter \
+        --K 2048
 
-    # Using pretrained DINO features:
+    # Multi-dataset (ImageNet + Places365 + COCO, ~3.4M images):
     python fit_gmm.py \
         --use_hf \
-        --hf_token YOUR_HF_TOKEN \
+        --hf_token $HF_TOKEN \
+        --datasets imagenet places365 coco \
         --output_dir ./checkpoints/gmm \
-        --feature_extractor dinov2_vitb14 \
-        --K 1024
+        --use_raw_patches \
+        --skip_upsampling \
+        --color_jitter \
+        --K 4096
+
+    # Quick test with multiple datasets:
+    python fit_gmm.py \
+        --use_hf \
+        --hf_token $HF_TOKEN \
+        --datasets imagenet places365 coco \
+        --output_dir ./checkpoints/gmm \
+        --use_raw_patches \
+        --skip_upsampling \
+        --color_jitter \
+        --K 2048 \
+        --max_images 10000 \
+        --chunk_size 256 \
+        --tokens_per_update 500000
 
     # From folder-based ImageNet:
     python fit_gmm.py \
         --data_dir /path/to/imagenet/train \
         --output_dir ./checkpoints/gmm \
         --use_raw_patches \
-        --K 1024
+        --color_jitter \
+        --K 2048
 """
 
 import argparse
@@ -44,8 +64,15 @@ from feature_extractor import FeatureExtractor, RawPatchExtractor
 from dataset import ImageNetDataset, create_dataloader
 
 import sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from train.data import HuggingFaceImageNet
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+# print(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from train.data import (
+    HuggingFaceImageNet,
+    create_hf_gmm_dataloader,
+    create_multi_dataset,
+)
+from train.data.hf_dataset import StreamingMultiDataset, create_streaming_dataloader
+from train.jepa.augment import GMMTrainingAugmentation
 
 
 def setup_distributed():
@@ -159,38 +186,107 @@ class GMMTrainer:
         if is_main_process():
             self._print_config()
 
+        # Create augmentation for GMM fitting
+        gmm_augmentation = GMMTrainingAugmentation(
+            img_size=self.args.img_size,
+            scale_range=(self.args.scale_min, self.args.scale_max),
+            color_jitter=self.args.color_jitter,
+        )
+
         # Create dataset from HuggingFace or folder
         if self.args.use_hf:
-            dataset = HuggingFaceImageNet(
-                split="train",
-                transform=self.extractor.transform,
-                hf_token=self.args.hf_token,
-                cache_dir=self.args.hf_cache_dir,
-                max_samples=self.args.max_images,
-            )
+            if self.args.streaming:
+                # Streaming mode - instant startup, loads data on-demand
+                if is_main_process():
+                    print("[GMM] Using STREAMING mode for instant startup...")
+
+                # Cap workers for streaming to avoid connection issues
+                streaming_workers = min(self.args.num_workers, 4)
+
+                dataset = StreamingMultiDataset(
+                    dataset_names=self.args.datasets,
+                    transform=gmm_augmentation,
+                    hf_token=self.args.hf_token,
+                    skip_upsampling=self.args.skip_upsampling,
+                    target_resolution=self.args.img_size,
+                    shuffle_buffer=self.args.shuffle_buffer,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                )
+                # Streaming datasets use simpler DataLoader (no sampler)
+                dataloader = DataLoader(
+                    dataset,
+                    batch_size=self.args.batch_size,
+                    num_workers=streaming_workers,
+                    pin_memory=True,
+                    prefetch_factor=2 if streaming_workers > 0 else None,
+                )
+            else:
+                # Non-streaming mode - downloads entire dataset first
+                if len(self.args.datasets) > 1:
+                    # Multi-dataset mode
+                    dataset = create_multi_dataset(
+                        dataset_names=self.args.datasets,
+                        transform=gmm_augmentation,
+                        hf_token=self.args.hf_token,
+                        cache_dir=self.args.hf_cache_dir,
+                        max_samples_per_dataset=self.args.max_images,
+                        max_total_samples=None,
+                        skip_upsampling=self.args.skip_upsampling,
+                        target_resolution=self.args.img_size,
+                        num_proc=self.args.num_proc,
+                    )
+                else:
+                    # Single dataset mode (default: imagenet)
+                    dataset = HuggingFaceImageNet(
+                        split="train",
+                        transform=gmm_augmentation,
+                        hf_token=self.args.hf_token,
+                        cache_dir=self.args.hf_cache_dir,
+                        max_samples=self.args.max_images,
+                        skip_upsampling=self.args.skip_upsampling,
+                        target_resolution=self.args.img_size,
+                        num_proc=self.args.num_proc,
+                    )
+
+                if dist.is_initialized():
+                    sampler = DistributedSampler(dataset, shuffle=True)
+                    dataloader = DataLoader(
+                        dataset,
+                        batch_size=self.args.batch_size,
+                        sampler=sampler,
+                        num_workers=self.args.num_workers,
+                        pin_memory=True,
+                    )
+                else:
+                    dataloader = create_dataloader(
+                        dataset,
+                        batch_size=self.args.batch_size,
+                        num_workers=self.args.num_workers,
+                        shuffle=True,
+                    )
         else:
             dataset = ImageNetDataset(
                 self.args.data_dir,
-                transform=self.extractor.transform,
+                transform=gmm_augmentation,
                 max_samples=self.args.max_images,
             )
-
-        if dist.is_initialized():
-            sampler = DistributedSampler(dataset, shuffle=True)
-            dataloader = DataLoader(
-                dataset,
-                batch_size=self.args.batch_size,
-                sampler=sampler,
-                num_workers=self.args.num_workers,
-                pin_memory=True,
-            )
-        else:
-            dataloader = create_dataloader(
-                dataset,
-                batch_size=self.args.batch_size,
-                num_workers=self.args.num_workers,
-                shuffle=True,
-            )
+            if dist.is_initialized():
+                sampler = DistributedSampler(dataset, shuffle=True)
+                dataloader = DataLoader(
+                    dataset,
+                    batch_size=self.args.batch_size,
+                    sampler=sampler,
+                    num_workers=self.args.num_workers,
+                    pin_memory=True,
+                )
+            else:
+                dataloader = create_dataloader(
+                    dataset,
+                    batch_size=self.args.batch_size,
+                    num_workers=self.args.num_workers,
+                    shuffle=True,
+                )
 
         buffer = []
         buffer_tokens = 0
@@ -308,7 +404,9 @@ class GMMTrainer:
         print("[GMM Fitting] Vision Features")
         print("=" * 60)
         if self.args.use_hf:
-            print("  Data source: HuggingFace (ILSVRC/imagenet-1k)")
+            datasets_str = ", ".join(self.args.datasets)
+            mode = "STREAMING" if self.args.streaming else "full download"
+            print(f"  Data source: HuggingFace ({datasets_str}) [{mode}]")
         else:
             print(f"  Data source: {self.args.data_dir}")
         if self.args.use_raw_patches:
@@ -318,6 +416,12 @@ class GMMTrainer:
             print(f"  Feature extractor: {self.args.feature_extractor}")
         print(f"  Feature dim: {self.feature_dim}")
         print(f"  K (clusters): {self.args.K}")
+        print(f"  Augmentation:")
+        print(f"    Scale range: ({self.args.scale_min}, {self.args.scale_max})")
+        print(f"    Color jitter: {self.args.color_jitter}")
+        print(f"    Skip upsampling: {self.args.skip_upsampling}")
+        if self.args.streaming:
+            print(f"    Shuffle buffer: {self.args.shuffle_buffer}")
         print(f"  World size: {self.world_size}")
         print(f"  Device: {self.device}")
         print("=" * 60)
@@ -351,7 +455,14 @@ def parse_args():
     parser.add_argument(
         "--use_hf",
         action="store_true",
-        help="Use HuggingFace ImageNet dataset instead of folder-based",
+        help="Use HuggingFace datasets instead of folder-based",
+    )
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        default=["imagenet"],
+        choices=["imagenet", "imagenet21k", "places365", "coco"],
+        help="Datasets to use for GMM fitting (can specify multiple)",
     )
     parser.add_argument(
         "--hf_token",
@@ -364,6 +475,17 @@ def parse_args():
         type=str,
         default=None,
         help="HuggingFace dataset cache directory",
+    )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Use streaming mode for instant startup (recommended for large datasets like ImageNet-21K)",
+    )
+    parser.add_argument(
+        "--shuffle_buffer",
+        type=int,
+        default=10000,
+        help="Shuffle buffer size for streaming mode",
     )
 
     # Feature extraction options
@@ -399,9 +521,39 @@ def parse_args():
     )
     parser.add_argument("--K", type=int, default=1024, help="Number of GMM components")
 
+    # Augmentation options for GMM fitting
+    parser.add_argument(
+        "--scale_min",
+        type=float,
+        default=0.5,
+        help="Minimum crop scale for augmentation (wider range = more diversity)",
+    )
+    parser.add_argument(
+        "--scale_max",
+        type=float,
+        default=1.0,
+        help="Maximum crop scale for augmentation",
+    )
+    parser.add_argument(
+        "--color_jitter",
+        action="store_true",
+        help="Enable color jitter augmentation for more diversity",
+    )
+    parser.add_argument(
+        "--skip_upsampling",
+        action="store_true",
+        help="Filter out images that would require upsampling (native resolution < img_size)",
+    )
+
     parser.add_argument("--batch_size", type=int, default=64, help="Image batch size")
     parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers")
     parser.add_argument("--max_images", type=int, default=None, help="Max images to use")
+    parser.add_argument(
+        "--num_proc",
+        type=int,
+        default=None,
+        help="Number of processes for parallel dataset loading/filtering (default: CPU count)",
+    )
 
     parser.add_argument(
         "--tokens_per_update",
@@ -430,6 +582,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+
+    print(args.__dict__)
 
     # Validate arguments
     if not args.use_hf and args.data_dir is None:

@@ -120,6 +120,64 @@ class SimpleAugmentation:
         return self.transform(img)
 
 
+class GMMTrainingAugmentation:
+    """
+    Augmentation for GMM fitting - maximizes patch diversity without artifacts.
+
+    Key principle: All augmentations must preserve real image pixels.
+    NO rotation, perspective transforms, or cutout - these introduce fill pixels
+    that would create artificial cluster patterns.
+
+    Args:
+        img_size: Target image size.
+        scale_range: Random crop scale range (wider = more diversity).
+        ratio_range: Aspect ratio range for random crop.
+        color_jitter: Whether to apply color jitter.
+        color_jitter_strength: Strength of color jitter (brightness, contrast, saturation).
+        hue_jitter: Hue jitter amount.
+    """
+
+    def __init__(
+        self,
+        img_size: int = 224,
+        scale_range: Tuple[float, float] = (0.5, 1.0),
+        ratio_range: Tuple[float, float] = (0.75, 1.33),
+        color_jitter: bool = True,
+        color_jitter_strength: float = 0.2,
+        hue_jitter: float = 0.05,
+    ):
+        transforms_list = [
+            transforms.RandomResizedCrop(
+                img_size,
+                scale=scale_range,
+                ratio=ratio_range,
+                interpolation=transforms.InterpolationMode.BICUBIC,
+            ),
+            transforms.RandomHorizontalFlip(),
+        ]
+
+        if color_jitter:
+            transforms_list.append(
+                transforms.ColorJitter(
+                    brightness=color_jitter_strength,
+                    contrast=color_jitter_strength,
+                    saturation=color_jitter_strength * 0.5,
+                    hue=hue_jitter,
+                )
+            )
+
+        transforms_list.extend([
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ])
+
+        self.transform = transforms.Compose(transforms_list)
+
+    def __call__(self, img) -> torch.Tensor:
+        """Apply transform to image."""
+        return self.transform(img)
+
+
 def get_eval_transform(img_size: int = 224) -> transforms.Compose:
     """Get evaluation transform."""
     return transforms.Compose([
